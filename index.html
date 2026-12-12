@@ -53,6 +53,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid 
 .step:disabled{opacity:.45}
 .stars{color:var(--sun);letter-spacing:2px;font-size:16px}.stars .off{color:var(--line)}
 /* player */
+.ear{display:inline-flex;align-items:center;gap:4px;font-size:14px;padding:4px 8px;border-radius:99px;background:#eef1f8}.ear i{width:12px;height:12px;border-radius:50%;background:#c9cfdc;transition:background .1s}.ear.on i{background:#2fbf71;box-shadow:0 0 8px #2fbf71}
 .pbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0 10px}
 .seg{display:inline-flex;background:var(--chip);border-radius:999px;padding:3px}.seg button{border-radius:999px;padding:6px 12px;font-weight:800;min-height:40px}.seg button[aria-pressed=true]{background:var(--hero);color:#fff}
 .stage{position:relative;background:var(--paper);border-radius:22px;overflow:hidden;color:#16203f;border:2px solid var(--line)}
@@ -124,59 +125,69 @@ function fftIn(re,im){const n=re.length;for(let i=1,j=0;i<n;i++){let b=n>>1;for(
 const hann={};function win(n){if(!hann[n]){const w=new Float32Array(n);for(let i=0;i<n;i++)w[i]=.5-.5*Math.cos(2*Math.PI*i/(n-1));hann[n]=w}return hann[n]}
 const db=v=>20*Math.log10(v+1e-12);
 function specDb(x,off,n){const re=new Float64Array(n),im=new Float64Array(n),w=win(n);for(let i=0;i<n;i++)re[i]=(x[off+i]||0)*w[i];fftIn(re,im);const m=new Float32Array(n/2);for(let i=0;i<n/2;i++)m[i]=db(Math.hypot(re[i],im[i])/n*4);return m}
-const HK=[12,19,24,28,31,34,36,38,40,41,43,44];
+const LOWN=52;const HK=[12,19,24,28,31,34,36,38,40,41,43,44];
 const mf=(m,c=0)=>440*Math.pow(2,(m-69)/12+c/1200);
 function create(sr,opt={}){
  const N=opt.N||4096,S=1024;const bin=sr/N;
- const st={cents:opt.cents||0,prevS:null,flux:[],lastOnset:-1,level:-100};
+ const st={cents:opt.cents||0,prevS:null,flux:[],lastOnset:-1,level:-100,nf:null,nr:null};
  function frame(buf,end,time){
   const sp=specDb(buf,end-N,N);const ss=specDb(buf,end-S,S);
   const lo=Math.max(2,Math.floor(55/bin)),hi=Math.floor(4500/bin);const arr=Array.prototype.slice.call(sp,lo,hi).sort((a,b)=>a-b);const floor=arr[arr.length>>1];
-  // spectral peaks with interpolated frequency
-  const peaks=[];let maxDb=-200;
-  for(let i=lo;i<hi;i++){const b=sp[i];if(b>sp[i-1]&&b>=sp[i+1]&&b>floor+9){const a=sp[i-1],c=sp[i+1],d=a-2*b+c,p=d?.5*(a-c)/d:0;const lv=b-.25*(a-c)*p;peaks.push({f:(i+p)*bin,db:lv});if(lv>maxDb)maxDb=lv}}
-  let e=0;for(let i=end-S;i<end;i++)e+=buf[i]*buf[i];const rms=db(Math.sqrt(e/S));st.level=rms;
+  // noise profile per bin: minimum of a smoothed spectrum, rising slowly (about 2.5 dB/s)
+  const half=sp.length;if(!st.nf){st.nf=new Float32Array(half).fill(-200)}const nf=st.nf;
+  // skip learning while any part of the window is digital silence (mic still starting), or the profile gets stuck too low
+  let e1=0,e2=0;for(let i=end-N;i<end-N+1024;i++)e1+=(buf[i]||0)*(buf[i]||0);for(let i=end-1024;i<end;i++)e2+=(buf[i]||0)*(buf[i]||0);const live=e1>1e-9&&e2>1e-9;
+  if(live)for(let i=2;i<hi+8&&i<half-2;i++){let pw=0;for(let k=-2;k<=2;k++)pw+=Math.pow(10,sp[i+k]/10);const sm=10*Math.log10(pw/5);if(nf[i]===-200||sm<nf[i])nf[i]=sm;else nf[i]+=0.04}
+  // spectral peaks with interpolated frequency: must be narrow (tonal) and well above the noise profile
+  const peaks=[];let maxDb=-200;const NF=opt.nfMargin??18,PR=opt.prom??8;
+  for(let i=lo;i<(live?hi:lo);i++){const b=sp[i];if(b>sp[i-1]&&b>=sp[i+1]&&b>floor+9&&b>nf[i]+NF&&b-Math.max(Math.min(sp[i-1],sp[i-2],sp[i-3],sp[i-4]),Math.min(sp[i+1],sp[i+2],sp[i+3],sp[i+4]))>PR){const a=sp[i-1],c=sp[i+1],d=a-2*b+c,p=d?.5*(a-c)/d:0;const lv=b-.25*(a-c)*p;peaks.push({f:(i+p)*bin,db:lv});if(lv>maxDb)maxDb=lv}}
+  let e=0;for(let i=end-S;i<end;i++)e+=buf[i]*buf[i];const rms=db(Math.sqrt(e/S));st.level=rms;if(st.nr===null||rms<st.nr)st.nr=rms;else st.nr+=0.04;
   // spectral flux on short window (dB rises above max-55), peak-picked one frame late
   let fl=0;const ref=st.prevS,sb=sr/S,top=Math.floor(10000/sb);
   if(ref){let mx=-200;for(let i=2;i<top;i++)if(ss[i]>mx)mx=ss[i];const f2=mx-55;for(let i=2;i<top;i++){const a=Math.max(ss[i],f2),b=Math.max(ref[i],f2);if(a>b)fl+=a-b}}st.prevS=ss;
   const H=st.flux;let onset=false;
   if(H.length>=3){const prev=H[H.length-1];const w=H.slice(-13,-1).sort((a,b)=>a-b);const th=w[w.length>>1]*(opt.fluxK??1.5)+(opt.fluxD??10);
-   if(prev>th&&prev>=fl&&st.pr>(opt.gate??-75)&&time-st.lastOnset>0.08){onset=true;st.lastOnset=time-st.hop}}
+   if(prev>th&&prev>=fl&&st.pr>(opt.gate??-75)&&st.pr>st.nr+(opt.rise??-99)&&time-st.lastOnset>0.08){onset=true;st.lastOnset=time-st.hop}}
   H.push(fl);if(H.length>40)H.shift();st.hop=time-(st.t||time);st.t=time;st.pr=rms;
   return{peaks,floor,maxDb,rms,onset,onsetT:st.lastOnset,flux:fl,time}}
  // level (dB) of the spectral peak within 40 cents of f, or -200
  function at(fr,f){let best=-200;for(const p of fr.peaks){if(Math.abs(1200*Math.log2(p.f/f))<40&&p.db>best)best=p.db}return best}
- function noteDb(fr,m){const f=mf(m,st.cents);const h1=at(fr,f),h2=at(fr,2*f),h3=at(fr,3*f);return{h1,h2,h3,a1:h1-fr.floor,a2:h2-fr.floor,rel:h1-fr.maxDb,rel2:h2-fr.maxDb,lv:m<48?Math.max(h1,h2):h1}}
+ function dev(fr,f){let best=-200,c=null;for(const p of fr.peaks){const x=1200*Math.log2(p.f/f);if(Math.abs(x)<40&&p.db>best){best=p.db;c=x}}return c}
+ function noteDb(fr,m){const f=mf(m,st.cents);const h1=at(fr,f),h2=at(fr,2*f),h3=at(fr,3*f);return{c:dev(fr,m<LOWN?2*f:f),h1,h2,h3,a1:h1-fr.floor,a2:h2-fr.floor,rel:h1-fr.maxDb,rel2:h2-fr.maxDb,lv:m<LOWN?Math.max(h1,h2):h1}}
  function present(fr,m,expected){const v=noteDb(fr,m);
-  const strong=m<48?(v.a2>15&&v.rel2>-26):(v.a1>15&&v.rel>-26);
+  const strong=m<LOWN?(v.a2>15&&v.rel2>-26):(v.a1>15&&v.rel>-26);
   if(!strong)return false;
   // is this only a harmonic of a lower, louder sounding note that is not expected?
   for(const k of HK){const s=m-k;if(s<28)break;if(expected&&expected.some(x=>(x-s)%12===0))continue;const sv=noteDb(fr,s);if(sv.a1>12&&sv.h1>=v.h1-4&&sv.rel>-25)return false}
   return true}
  // which notes are sounding (fundamentals), lowest first, harmonics removed
- function sounding(fr,minRel=-26,lo=40,hi=96){const out=[];for(let m=lo;m<=hi;m++){if(present(fr,m,out)&&noteDb(fr,m)[m<48?'rel2':'rel']>minRel)out.push(m)}
+ function sounding(fr,minRel=-26,lo=40,hi=96){const out=[];for(let m=lo;m<=hi;m++){if(present(fr,m,out)&&noteDb(fr,m)[m<LOWN?'rel2':'rel']>minRel)out.push(m)}
   return out.filter(m=>!out.some(s=>s<m&&HK.includes(m-s)&&noteDb(fr,s).h1>=noteDb(fr,m).h1-4))}
  // cents offset of the fundamental near note m (for tuning check)
  function tune(fr,m){const f=mf(m,0);let best=null;for(const p of fr.peaks){const c=1200*Math.log2(p.f/f);if(Math.abs(c)<70&&(!best||p.db>best.db))best={c,db:p.db}}return best}
  return{frame,present,sounding,noteDb,tune,st,N,S}}
 return{create,mf,db}})();
 // Wait-mode judge: decides when the expected notes have been played, and spots wrong notes.
-const Judge=(()=>{function create(d,o={}){let hist={},E=[],t0=0,armed=false,onT=-1,seen=new Set(),cnt={},wc={},preFr=null,prevFr=null,wrongDone=false,anyWrong=false;
- const settle=o.settle??0.055;
+const Judge=(()=>{const LOWN=52;function create(d,o={}){let lastE=[],cs={},hist={},E=[],t0=0,armed=false,onT=-1,seen=new Set(),cnt={},wc={},preFr=null,prevFr=null,wrongDone=false,anyWrong=false;
+ const settle=o.settle??0.055,NEED=o.need??3;
  const lv=(fr,m)=>fr?d.noteDb(fr,m).lv:-200;
- function expect(notes,time){E=notes.slice();hist={};t0=time;armed=false;seen=new Set();cnt={}}
+ // voices put new energy an octave or a twelfth below the note; a piano key does not
+ function subNew(fr,c){if(E.length>1)return false;const v=d.noteDb(fr,c);for(const k of [12,19,24]){const s=c-k;if(s<28||E.some(x=>(x-s)%12===0))continue;const a=d.noteDb(fr,s);if(a.c!==null&&Math.abs(a.c)<30&&a.h1>v.h1-20&&a.h1-lv(preFr,s)>6)return true}return false}
+ function expect(notes,time){lastE=E;E=notes.slice();hist={};t0=time;armed=false;seen=new Set();cnt={}}
  // returns {hit:true,t} when all expected notes were played, {wrong:[notes]} for a fresh wrong note
  function step(fr){let out={};
   // backup onset: an expected note's own level jumps (catches soft repeats the broadband detector misses)
   let rose=false;if(!armed||fr.time-onT>0.15){for(const m of E){const h=(hist[m]=hist[m]||[]);const v=lv(fr,m);h.push(v);if(h.length>10)h.shift();const mn=Math.min(...h.slice(0,-1));if(h.length>3&&v-mn>7&&v>fr.floor+15)rose=true}}
   if(rose&&!fr.onset&&fr.time-0.03>t0+0.02&&!(armed&&fr.time-onT<0.15)){fr={...fr,onset:true,onsetT:fr.time-0.03}}
-  if(fr.onset&&fr.onsetT>t0+0.02){armed=true;onT=fr.onsetT;seen=new Set();cnt={};wc={};preFr=prevFr;wrongDone=false;anyWrong=false}
+  if(fr.onset&&fr.onsetT>t0+0.02){armed=true;onT=fr.onsetT;seen=new Set();cnt={};cs={};wc={};preFr=prevFr;wrongDone=false;anyWrong=false}
   const age=fr.time-onT;
   if(armed&&age<0.8&&age>=settle){
    const pcs=E.map(m=>m%12);
-   const w=d.sounding(fr,-12).filter(s=>!pcs.includes(s%12)&&(lv(preFr,s)<fr.floor+12||lv(fr,s)-lv(preFr,s)>6));
+   const w=d.sounding(fr,-12).filter(s=>{const v=d.noteDb(fr,s);return !pcs.includes(s%12)&&Math.abs(v.c??99)<=(o.wtol??25)&&(s<LOWN?Math.max(v.h1,v.h2??-200):v.h1)>fr.floor+(o.wfl??22)}).filter(s=>(lv(preFr,s)<fr.floor+12||lv(fr,s)-lv(preFr,s)>6));
    if(w.length)anyWrong=true;
-   for(const m of E){let ok=false;for(const c of (E.length>1?[m]:[m,m-12,m+12])){if(d.present(fr,c,E)&&d.noteDb(fr,c)[c<48?'rel2':'rel']>(E.length>1?-20:-16)){const p=lv(preFr,c);if(p<fr.floor+12||lv(fr,c)-p>3||!anyWrong)ok=true}}cnt[m]=(cnt[m]||0)+(ok?1:0);if(cnt[m]>=2)seen.add(m)}
+   for(const m of E){let ok=false;for(const c of (E.length>1?[m]:[m,m-12,m+12])){if(d.present(fr,c,E)&&!subNew(fr,c)&&Math.abs(d.noteDb(fr,c).c??99)<=(E.length>1?(o.tolChord??30):(o.tol??20))&&d.noteDb(fr,c)[c<LOWN?'rel2':'rel']>(E.length>1?-20:-16)){const p=lv(preFr,c);if(p<fr.floor+12||lv(fr,c)-p>3||(!anyWrong&&lastE.includes(m))){ok=true;const cc=d.noteDb(fr,c).c;if(cc!==null)(cs[m]=cs[m]||[]).push(cc)}}}cnt[m]=(cnt[m]||0)+(ok?1:0);
+    // a real piano note holds a steady pitch; voices glide and wobble
+    const cl=(cs[m]||[]).slice(-NEED);const steady=cl.length>=NEED&&Math.max(...cl)-Math.min(...cl)<=(o.wobble??99);if(cnt[m]>=NEED&&steady)seen.add(m)}
    if(E.length&&E.every(m=>seen.has(m))){armed=false;out.hit=true;out.t=onT}
    else if(!wrongDone&&age<0.45){const nw={};for(const s of w)nw[s]=(wc[s]||0)+1;wc=nw;const firm=E.some(m=>cnt[m]>0)?[]:w.filter(s=>wc[s]>=3);if(firm.length){wrongDone=true;out.wrong=firm}}}
   prevFr=fr;return out}
@@ -342,6 +353,7 @@ const RANKS=['Key Cub','Note Spotter','Tune Tracker','Melody Fox','Chord Champio
 // ---------- store (this iPad only) ----------
 const KEY='pipPiano.v1';
 const D0={name:'',start:1,goal:10,days:{},stars:{},best:{},xp:0,notes:0,badges:{},missions:{},reward:{text:'',target:0,kind:'stars',from:''},input:'mic',lat:0,letters:true,view:'sheet',unlockAll:false,cal:{cents:0,gate:-72,at:0,chords:null},seen:false,songsDone:0,hist:{}};
+const JO=()=>S.cal.at?{}:{tol:35,tolChord:40};
 let S=(()=>{try{const s=JSON.parse(localStorage.getItem(KEY)||'null');return s?{...D0,...s,cal:{...D0.cal,...(s.cal||{})},reward:{...D0.reward,...(s.reward||{})}}:{...D0}}catch(e){return{...D0}}})();
 function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}scheduleBackup()}
 function logHist(key,o){const h=(S.hist[key]=S.hist[key]||[]);h.push({t:Date.now(),...o});if(h.length>80)h.splice(0,h.length-80)}
@@ -500,7 +512,7 @@ function vPlay(v,id,ret='songs'){const Sg=song(id);if(!Sg)return go('songs');act
  ${has2?`<span class="seg" id="hands">${Sg.rhP?'<button data-v="R">Right</button>':''}${Sg.lhP?'<button data-v="L">Left</button>':''}<button data-v="both">Both</button></span>`:''}
  <span class="seg" id="view"><button data-v="sheet">Music</button><button data-v="fall">Falling</button></span>
  <span class="seg" id="speed"><button data-v=".5">Slow</button><button data-v=".75">Steady</button><button data-v="1">Full</button></span>
- <button class="chip" id="letters" aria-pressed="${letters}">ABC</button><button class="chip" id="listen">▶ Listen</button></div>
+ <button class="chip" id="letters" aria-pressed="${letters}">ABC</button><button class="chip" id="listen">▶ Listen</button>${useMic()?'<span class="ear" id="ear" title="Lights up when Pip hears a note">👂 <i></i></span>':''}</div>
  <div class="stage" id="stage"><div class="sheet" id="sheet"></div><canvas class="fall" id="fall" hidden></canvas><div class="kb" id="kb">${kbHTML(lo,hi,true)}</div><div class="overlay" id="ov"></div></div>
  <div class="coach">${fox()}<div class="bubble" id="say">Ready when you are!</div></div>`;
  bind(v);const kb=v.querySelector('#kb'),sheet=v.querySelector('#sheet'),cv=v.querySelector('#fall'),ov=v.querySelector('#ov');
@@ -528,7 +540,7 @@ function vPlay(v,id,ret='songs'){const Sg=song(id);if(!Sg)return go('songs');act
  function showStart(){const prob=useMic()?'':micProblem();ov.hidden=false;ov.innerHTML=`<div class="card"><h3>${mode==='wait'?'Wait for me':'Play-along'}</h3><p>${mode==='wait'?'The music waits until you play the right note. Take your time.':'The music moves at a steady beat. Play each note when it reaches the line.'}</p>
   ${useMic()?'<p class="small muted">Put the iPad on the music stand. Pip listens through the microphone.</p>':`<p class="small muted">${esc(prob)}</p>`}<button class="btn primary block" id="go">Start</button></div>`;ov.querySelector('#go').onclick=start}
  async function start(){audio();touch();if(useMic()){const ok=await Mic.start();if(!ok){say(micProblem(),'bad')}}ov.hidden=true;st.i=0;st.marks=st.ev.map(()=>'');st.wrongs=0;st.firstTry=0;st.wrongHere=0;st.res={perfect:0,good:0,ok:0,miss:0};st.running=true;st.tapSet=new Set();
-  if(Mic.ok&&useMic()){st.judge=Judge.create(Mic.det);Mic.fns.add(onFrame)}paintSheet();
+  if(Mic.ok&&useMic()){st.judge=Judge.create(Mic.det,JO());Mic.fns.add(onFrame)}paintSheet();
   if(mode==='wait'){expect(AU.ctx.currentTime);say('Play the orange note'+(st.ev[0].notes.length>1?'s':'')+'. '+hint(st.ev[0]))}
   else{const c=AU.ctx;st.spb=60/(Sg.bpm*speed);st.t0=c.currentTime+0.4+Sg.ts*st.spb;for(let b=0;b<Sg.ts;b++)click(c.currentTime+0.4+b*st.spb,b===0);st.nextClick=Sg.ts;expect(winStart(0));say('Count in… '+Array.from({length:Sg.ts},(_,i)=>i+1).join(' '))}
   loop()}
@@ -537,7 +549,7 @@ function vPlay(v,id,ret='songs'){const Sg=song(id);if(!Sg)return go('songs');act
  function winEnd(i){const nx=i+1<st.ev.length?evT(i+1):1e9;return evT(i)+Math.min(.3,(nx-evT(i))*.6)}
  function expect(t0){const e=st.ev[st.i];if(!e)return;st.wrongHere=0;st.tapSet=new Set();if(st.judge)st.judge.expect(e.notes.map(n=>n.m),t0);expKeys();paintSheet()}
  function hint(e){return e.notes.map(n=>n.name).join(' + ')}
- function onFrame(fr){if(!st.running||st.demo)return;const r=st.judge.step(fr);if(r.hit)hit(r.t);else if(r.wrong)wrong(r.wrong)}
+ function onFrame(fr){const ear=document.getElementById('ear');if(ear)ear.classList.toggle('on',fr.peaks.length>0);if(!st.running||st.demo)return;const r=st.judge.step(fr);if(r.hit)hit(r.t);else if(r.wrong)wrong(r.wrong)}
  function tap(m){touch();if(!st.running){tone(m,0,.6);return}if(!useMic()||!Mic.ok)tone(m,0,.6);const e=st.ev[st.i];if(!e)return;
   const ms=e.notes.map(n=>n.m);if(ms.includes(m)){st.tapSet.add(m);if(ms.every(x=>st.tapSet.has(x)))hit(AU.ctx.currentTime-(S.lat||0)/1000)}else wrong([m])}
  function hit(t){const e=st.ev[st.i];S.notes+=e.notes.length;let grade='ok';
@@ -597,7 +609,7 @@ function vReader(v,id,ret){if(id==='free'||!READERS[id]){v.innerHTML=`<div class
   v.querySelector('.card').innerHTML=`<div style="text-align:center"><div class="bigstars">${[1,2,3].map(i=>i<=n?'★':'<span class="off">★</span>').join('')}</div><h3>${right} of ${N} right first time</h3><div class="res"><div><b>${secs}s</b>time</div><div><b>${bestCombo}</b>best combo</div><div><b>+${right*2+g*25}</b>XP</div></div><div class="row" style="justify-content:center"><button class="btn" id="ag">Again</button><button class="btn primary" id="dn">Done</button></div></div>`;
   v.querySelector('#ag').onclick=()=>go('reader',id,ret);v.querySelector('#dn').onclick=()=>go(ret||'reader');if(judge)Mic.fns.clear()}
  v.querySelectorAll('[data-l]').forEach(b=>b.onclick=()=>answer(b.dataset.l));
- (async()=>{if(useMic()){audio();if(await Mic.start()){judge=Judge.create(Mic.det);Mic.fns.add(fr=>{if(!cur)return;const r=judge.step(fr);if(r.hit)answer(cur.p[0],true);else if(r.wrong)answer(mName(r.wrong[0])[0]===cur.p[0]?'?':mName(r.wrong[0]).replace('♯','#'),true)})}}nextQ()})()}
+ (async()=>{if(useMic()){audio();if(await Mic.start()){judge=Judge.create(Mic.det,JO());Mic.fns.add(fr=>{if(!cur)return;const r=judge.step(fr);if(r.hit)answer(cur.p[0],true);else if(r.wrong)answer(mName(r.wrong[0])[0]===cur.p[0]?'?':mName(r.wrong[0]).replace('♯','#'),true)})}}nextQ()})()}
 // ---------- RHYTHM ----------
 function vRhythm(v,id,ret){if(id==='free'||!RHYTHMS[id]){v.innerHTML=`<div class="row">${back()}<h2 style="margin:0">Rhythm</h2></div><p class="muted">Listen to the pattern, then tap it on the big pad${Mic.supported()?' or play any piano key':''}.</p><div class="list">${Object.entries(RHYTHMS).map(([k,r])=>`<button class="songrow" data-go="rhythm" data-arg="${k}" data-ex="rhythm"><span class="lvb" style="--c:#d6c4ff">𝅘𝅥𝅮</span><span style="flex:1"><b>${esc(r.t)}</b></span>${starStr(stars('rhythm',k))}</button>`).join('')}</div>`;bind(v);return}
  const Y=RHYTHMS[id];activity.on=true;touch();let k=0,scores=[],taps=[],phase='idle',t0=0,raf=0;const spb=60/Y.bpm;

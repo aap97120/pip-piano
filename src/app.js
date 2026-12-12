@@ -10,6 +10,7 @@ const RANKS=['Key Cub','Note Spotter','Tune Tracker','Melody Fox','Chord Champio
 // ---------- store (this iPad only) ----------
 const KEY='pipPiano.v1';
 const D0={name:'',start:1,goal:10,days:{},stars:{},best:{},xp:0,notes:0,badges:{},missions:{},reward:{text:'',target:0,kind:'stars',from:''},input:'mic',lat:0,letters:true,view:'sheet',unlockAll:false,cal:{cents:0,gate:-72,at:0,chords:null},seen:false,songsDone:0,hist:{}};
+const JO=()=>S.cal.at?{}:{tol:35,tolChord:40};
 let S=(()=>{try{const s=JSON.parse(localStorage.getItem(KEY)||'null');return s?{...D0,...s,cal:{...D0.cal,...(s.cal||{})},reward:{...D0.reward,...(s.reward||{})}}:{...D0}}catch(e){return{...D0}}})();
 function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}scheduleBackup()}
 function logHist(key,o){const h=(S.hist[key]=S.hist[key]||[]);h.push({t:Date.now(),...o});if(h.length>80)h.splice(0,h.length-80)}
@@ -168,7 +169,7 @@ function vPlay(v,id,ret='songs'){const Sg=song(id);if(!Sg)return go('songs');act
  ${has2?`<span class="seg" id="hands">${Sg.rhP?'<button data-v="R">Right</button>':''}${Sg.lhP?'<button data-v="L">Left</button>':''}<button data-v="both">Both</button></span>`:''}
  <span class="seg" id="view"><button data-v="sheet">Music</button><button data-v="fall">Falling</button></span>
  <span class="seg" id="speed"><button data-v=".5">Slow</button><button data-v=".75">Steady</button><button data-v="1">Full</button></span>
- <button class="chip" id="letters" aria-pressed="${letters}">ABC</button><button class="chip" id="listen">▶ Listen</button></div>
+ <button class="chip" id="letters" aria-pressed="${letters}">ABC</button><button class="chip" id="listen">▶ Listen</button>${useMic()?'<span class="ear" id="ear" title="Lights up when Pip hears a note">👂 <i></i></span>':''}</div>
  <div class="stage" id="stage"><div class="sheet" id="sheet"></div><canvas class="fall" id="fall" hidden></canvas><div class="kb" id="kb">${kbHTML(lo,hi,true)}</div><div class="overlay" id="ov"></div></div>
  <div class="coach">${fox()}<div class="bubble" id="say">Ready when you are!</div></div>`;
  bind(v);const kb=v.querySelector('#kb'),sheet=v.querySelector('#sheet'),cv=v.querySelector('#fall'),ov=v.querySelector('#ov');
@@ -196,7 +197,7 @@ function vPlay(v,id,ret='songs'){const Sg=song(id);if(!Sg)return go('songs');act
  function showStart(){const prob=useMic()?'':micProblem();ov.hidden=false;ov.innerHTML=`<div class="card"><h3>${mode==='wait'?'Wait for me':'Play-along'}</h3><p>${mode==='wait'?'The music waits until you play the right note. Take your time.':'The music moves at a steady beat. Play each note when it reaches the line.'}</p>
   ${useMic()?'<p class="small muted">Put the iPad on the music stand. Pip listens through the microphone.</p>':`<p class="small muted">${esc(prob)}</p>`}<button class="btn primary block" id="go">Start</button></div>`;ov.querySelector('#go').onclick=start}
  async function start(){audio();touch();if(useMic()){const ok=await Mic.start();if(!ok){say(micProblem(),'bad')}}ov.hidden=true;st.i=0;st.marks=st.ev.map(()=>'');st.wrongs=0;st.firstTry=0;st.wrongHere=0;st.res={perfect:0,good:0,ok:0,miss:0};st.running=true;st.tapSet=new Set();
-  if(Mic.ok&&useMic()){st.judge=Judge.create(Mic.det);Mic.fns.add(onFrame)}paintSheet();
+  if(Mic.ok&&useMic()){st.judge=Judge.create(Mic.det,JO());Mic.fns.add(onFrame)}paintSheet();
   if(mode==='wait'){expect(AU.ctx.currentTime);say('Play the orange note'+(st.ev[0].notes.length>1?'s':'')+'. '+hint(st.ev[0]))}
   else{const c=AU.ctx;st.spb=60/(Sg.bpm*speed);st.t0=c.currentTime+0.4+Sg.ts*st.spb;for(let b=0;b<Sg.ts;b++)click(c.currentTime+0.4+b*st.spb,b===0);st.nextClick=Sg.ts;expect(winStart(0));say('Count in… '+Array.from({length:Sg.ts},(_,i)=>i+1).join(' '))}
   loop()}
@@ -205,7 +206,7 @@ function vPlay(v,id,ret='songs'){const Sg=song(id);if(!Sg)return go('songs');act
  function winEnd(i){const nx=i+1<st.ev.length?evT(i+1):1e9;return evT(i)+Math.min(.3,(nx-evT(i))*.6)}
  function expect(t0){const e=st.ev[st.i];if(!e)return;st.wrongHere=0;st.tapSet=new Set();if(st.judge)st.judge.expect(e.notes.map(n=>n.m),t0);expKeys();paintSheet()}
  function hint(e){return e.notes.map(n=>n.name).join(' + ')}
- function onFrame(fr){if(!st.running||st.demo)return;const r=st.judge.step(fr);if(r.hit)hit(r.t);else if(r.wrong)wrong(r.wrong)}
+ function onFrame(fr){const ear=document.getElementById('ear');if(ear)ear.classList.toggle('on',fr.peaks.length>0);if(!st.running||st.demo)return;const r=st.judge.step(fr);if(r.hit)hit(r.t);else if(r.wrong)wrong(r.wrong)}
  function tap(m){touch();if(!st.running){tone(m,0,.6);return}if(!useMic()||!Mic.ok)tone(m,0,.6);const e=st.ev[st.i];if(!e)return;
   const ms=e.notes.map(n=>n.m);if(ms.includes(m)){st.tapSet.add(m);if(ms.every(x=>st.tapSet.has(x)))hit(AU.ctx.currentTime-(S.lat||0)/1000)}else wrong([m])}
  function hit(t){const e=st.ev[st.i];S.notes+=e.notes.length;let grade='ok';
@@ -265,7 +266,7 @@ function vReader(v,id,ret){if(id==='free'||!READERS[id]){v.innerHTML=`<div class
   v.querySelector('.card').innerHTML=`<div style="text-align:center"><div class="bigstars">${[1,2,3].map(i=>i<=n?'★':'<span class="off">★</span>').join('')}</div><h3>${right} of ${N} right first time</h3><div class="res"><div><b>${secs}s</b>time</div><div><b>${bestCombo}</b>best combo</div><div><b>+${right*2+g*25}</b>XP</div></div><div class="row" style="justify-content:center"><button class="btn" id="ag">Again</button><button class="btn primary" id="dn">Done</button></div></div>`;
   v.querySelector('#ag').onclick=()=>go('reader',id,ret);v.querySelector('#dn').onclick=()=>go(ret||'reader');if(judge)Mic.fns.clear()}
  v.querySelectorAll('[data-l]').forEach(b=>b.onclick=()=>answer(b.dataset.l));
- (async()=>{if(useMic()){audio();if(await Mic.start()){judge=Judge.create(Mic.det);Mic.fns.add(fr=>{if(!cur)return;const r=judge.step(fr);if(r.hit)answer(cur.p[0],true);else if(r.wrong)answer(mName(r.wrong[0])[0]===cur.p[0]?'?':mName(r.wrong[0]).replace('♯','#'),true)})}}nextQ()})()}
+ (async()=>{if(useMic()){audio();if(await Mic.start()){judge=Judge.create(Mic.det,JO());Mic.fns.add(fr=>{if(!cur)return;const r=judge.step(fr);if(r.hit)answer(cur.p[0],true);else if(r.wrong)answer(mName(r.wrong[0])[0]===cur.p[0]?'?':mName(r.wrong[0]).replace('♯','#'),true)})}}nextQ()})()}
 // ---------- RHYTHM ----------
 function vRhythm(v,id,ret){if(id==='free'||!RHYTHMS[id]){v.innerHTML=`<div class="row">${back()}<h2 style="margin:0">Rhythm</h2></div><p class="muted">Listen to the pattern, then tap it on the big pad${Mic.supported()?' or play any piano key':''}.</p><div class="list">${Object.entries(RHYTHMS).map(([k,r])=>`<button class="songrow" data-go="rhythm" data-arg="${k}" data-ex="rhythm"><span class="lvb" style="--c:#d6c4ff">𝅘𝅥𝅮</span><span style="flex:1"><b>${esc(r.t)}</b></span>${starStr(stars('rhythm',k))}</button>`).join('')}</div>`;bind(v);return}
  const Y=RHYTHMS[id];activity.on=true;touch();let k=0,scores=[],taps=[],phase='idle',t0=0,raf=0;const spb=60/Y.bpm;
